@@ -32,6 +32,12 @@ export function resolvePageTitle(
   if (key) {
     return t.app.nav[key];
   }
+  if (normalized.startsWith("/sessions/")) {
+    return t.app.nav.sessions;
+  }
+  if (normalized === "/memory-wiki") {
+    return "Memory Wiki";
+  }
   // Derive title from pathname: "/profiles" → "Profiles"
   const segment = normalized.slice(1);
   if (segment) {

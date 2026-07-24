@@ -15,6 +15,7 @@ Key design decisions:
 """
 
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 import random
@@ -1103,9 +1104,17 @@ class SessionDB:
     _IMPORT_MAX_SESSION_BYTES = 5 * 1024 * 1024
     _IMPORT_MAX_TOTAL_BYTES = 25 * 1024 * 1024
 
-    def __init__(self, db_path: Path = None, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        read_only: bool = False,
+        immutable: bool = False,
+    ):
         self.db_path = db_path or DEFAULT_DB_PATH
         self.read_only = read_only
+        self.immutable = immutable
+        if immutable and not read_only:
+            raise ValueError("immutable mode requires read_only=True")
 
         self._lock = threading.Lock()
         self._write_count = 0
@@ -1128,9 +1137,11 @@ class SessionDB:
                 # never contends with that profile's running backend. The DB
                 # must already exist + be initialised (callers guard on
                 # db_path.exists()); a SELECT against an empty file raises and
-                # the caller degrades per-profile.
+                # the caller degrades per-profile. Immutable mode additionally
+                # prevents SQLite from creating WAL/SHM sidecars.
+                immutable_query = "&immutable=1" if immutable else ""
                 self._conn = sqlite3.connect(
-                    f"file:{self.db_path}?mode=ro",
+                    f"file:{self.db_path}?mode=ro{immutable_query}",
                     uri=True,
                     check_same_thread=False,
                     timeout=1.0,
@@ -1539,6 +1550,37 @@ class SessionDB:
                     logger.debug("WAL checkpoint (TRUNCATE) at close failed: %s", exc)
                 self._conn.close()
                 self._conn = None
+
+    @contextmanager
+    def read_snapshot(self):
+        """Yield a dedicated read-only DB whose reads share one SQLite snapshot.
+
+        The snapshot is established before yielding, so separate calls to public
+        read APIs (including paginated calls) observe the same database state.
+        The dedicated connection does not take this instance's Python lock and,
+        in WAL mode, does not block concurrent writers. The read transaction and
+        connection are always released when the context exits, including when a
+        caller raises.
+        """
+        snapshot = SessionDB(
+            db_path=self.db_path,
+            read_only=True,
+            immutable=self.immutable,
+        )
+        try:
+            with snapshot._lock:
+                snapshot._conn.execute("BEGIN")
+                # BEGIN is deferred; this read pins the snapshot before the
+                # caller can perform the first paginated query.
+                snapshot._conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            yield snapshot
+        finally:
+            try:
+                with snapshot._lock:
+                    if snapshot._conn is not None:
+                        snapshot._conn.execute("ROLLBACK")
+            finally:
+                snapshot.close()
 
     @staticmethod
     def _parse_schema_columns(schema_sql: str) -> Dict[str, Dict[str, str]]:
@@ -4008,7 +4050,7 @@ class SessionDB:
                     ) AS last_active
                 FROM sessions s
                 {where_sql}
-                ORDER BY s.started_at DESC
+                ORDER BY s.started_at DESC, s.id DESC
                 LIMIT ? OFFSET ?
             """
             params.extend([limit, offset])

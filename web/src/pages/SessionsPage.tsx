@@ -5,7 +5,7 @@ import {
   useCallback,
   useRef,
 } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -65,12 +65,38 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@nous-research/ui/ui/components/dialog";
+import { useProfileScope } from "@/contexts/useProfileScope";
 import { useSystemActions } from "@/contexts/useSystemActions";
 import { useToast } from "@nous-research/ui/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { usePageHeader } from "@/contexts/usePageHeader";
 import { PluginSlot } from "@/plugins";
 import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
+import {
+  clearedSessionDeepLinkState,
+  clearPinnedDeepLinkSession,
+  profileScopedSessionKey,
+  shouldInvalidatePinnedDeepLink,
+  shouldLeaveDeletedSessionRoute,
+  shouldReloadPinnedDeepLink,
+} from "@/lib/session-deep-link";
+import {
+  beginRequest,
+  invalidateRequests,
+  isCurrentRequest,
+  settleRequest,
+  type RequestGenerationState,
+} from "@/lib/request-generation";
+import {
+  applySessionListResponse,
+  beginSessionListRequest,
+  initialSessionListGuardState,
+  invalidateSessionListRequests,
+  isCurrentSessionListRequest,
+  reconcileOverviewAfterDeletion,
+  removeInvalidatedPinnedRows,
+  resetSessionListGuard,
+} from "@/lib/session-list-guard";
 
 const SOURCE_CONFIG: Record<string, { icon: typeof Terminal; color: string }> =
   {
@@ -81,6 +107,66 @@ const SOURCE_CONFIG: Record<string, { icon: typeof Terminal; color: string }> =
     whatsapp: { icon: Globe, color: "text-success" },
     cron: { icon: Clock, color: "text-warning" },
   };
+
+export function SessionDeepLinkLoadingStatus({ sessionId }: { sessionId: string }) {
+  return (
+    <div role="status" aria-live="polite" className="flex items-center gap-2">
+      <Spinner className="text-primary" />
+      <span className="text-sm text-muted-foreground">
+        Loading session {sessionId}…
+      </span>
+    </div>
+  );
+}
+
+export function SessionDeepLinkAlert({
+  sessionId,
+  detail,
+}: {
+  sessionId: string;
+  detail: string;
+}) {
+  return (
+    <div
+      role="alert"
+      aria-live="assertive"
+      className="border border-destructive/30 bg-destructive/[0.06] p-4"
+    >
+      <p className="text-sm font-medium text-destructive">
+        Unable to load session {sessionId}
+      </p>
+      <p className="mt-0.5 text-xs text-destructive/70">{detail}</p>
+    </div>
+  );
+}
+
+export function SessionExpansionButton({
+  expanded,
+  controlsId,
+  label,
+  onToggle,
+}: {
+  expanded: boolean;
+  controlsId: string;
+  label: string;
+  onToggle: () => void;
+}) {
+  return (
+    <Button
+      ghost
+      size="icon"
+      aria-label={label}
+      aria-expanded={expanded}
+      aria-controls={controlsId}
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggle();
+      }}
+    >
+      {expanded ? <ChevronDown /> : <ChevronRight />}
+    </Button>
+  );
+}
 
 /** Render an FTS5 snippet with highlighted matches.
  *  The backend wraps matches in >>> and <<< delimiters. */
@@ -533,10 +619,7 @@ function SessionRow({
     <div
       className={`max-w-full min-w-0 overflow-hidden border transition-colors ${containerClasses}`}
     >
-      <div
-        className="flex cursor-pointer items-start gap-3 p-3 transition-colors hover:bg-secondary/30"
-        onClick={onToggle}
-      >
+      <div className="flex items-start gap-3 p-3 transition-colors hover:bg-secondary/30">
         <span className="flex shrink-0 items-center pt-0.5">
           <Checkbox
             checked={isSelected}
@@ -544,6 +627,12 @@ function SessionRow({
             aria-label={t.sessions.selectSession}
           />
         </span>
+        <SessionExpansionButton
+          expanded={isExpanded}
+          controlsId={`session-details-${encodeURIComponent(session.id)}`}
+          label={`${isExpanded ? t.common.collapse : t.common.expand} session`}
+          onToggle={onToggle}
+        />
         <div className={`shrink-0 pt-0.5 ${sourceInfo.color}`}>
           <SourceIcon className="h-4 w-4" />
         </div>
@@ -647,7 +736,10 @@ function SessionRow({
       </div>
 
       {isExpanded && (
-        <div className="min-w-0 border-t border-border bg-background/50 p-4">
+        <div
+          id={`session-details-${encodeURIComponent(session.id)}`}
+          className="min-w-0 border-t border-border bg-background/50 p-4"
+        >
           {messages === null && !error && (
             <div className="flex items-center justify-center py-8">
               <Spinner className="text-xl text-primary" />
@@ -722,7 +814,10 @@ function SessionsPagination({
   );
 }
 
-export default function SessionsPage() {
+function SessionsWorkspace({ profile }: { profile: string }) {
+  const { sessionId: deepLinkedSessionId } = useParams<{ sessionId: string }>();
+  const navigate = useNavigate();
+  const { search: locationSearch } = useLocation();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
@@ -734,7 +829,22 @@ export default function SessionsPage() {
   >(null);
   const [searching, setSearching] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
+  const searchRequestRef = useRef<RequestGenerationState>({
+    generation: 0,
+    loading: false,
+  });
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const pinnedSessionRef = useRef<SessionInfo | null>(null);
+  const pageSessionIdsRef = useRef<Set<string>>(new Set());
+  const deepLinkRequestRef = useRef<RequestGenerationState>({
+    generation: 0,
+    loading: false,
+  });
+  const sessionListGuardRef = useRef(initialSessionListGuardState());
+  const overviewListGuardRef = useRef(initialSessionListGuardState());
+  const [deepLinkError, setDeepLinkError] = useState<string | null>(null);
+  const [deepLinkLoading, setDeepLinkLoading] = useState(false);
+  const [deepLinkReloadGeneration, setDeepLinkReloadGeneration] = useState(0);
   const logScrollRef = useRef<HTMLPreElement | null>(null);
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [overviewSessions, setOverviewSessions] = useState<SessionInfo[]>([]);
@@ -786,6 +896,67 @@ export default function SessionsPage() {
     lastClickedIndexRef.current = null;
   }, []);
 
+  const invalidateSessionLists = useCallback(
+    (deletedSessionIds: Iterable<string> | null) => {
+      const ids =
+        deletedSessionIds === null ? null : Array.from(deletedSessionIds);
+      sessionListGuardRef.current = invalidateSessionListRequests(
+        sessionListGuardRef.current,
+        ids,
+      );
+      overviewListGuardRef.current = invalidateSessionListRequests(
+        overviewListGuardRef.current,
+        ids,
+      );
+    },
+    [],
+  );
+
+  const invalidatePinnedSession = useCallback(
+    (deletedSessionIds: Iterable<string> | null) => {
+      const ids =
+        deletedSessionIds === null ? null : Array.from(deletedSessionIds);
+      const pinnedId = pinnedSessionRef.current?.id ?? null;
+      const invalidatesPin = shouldInvalidatePinnedDeepLink(pinnedId, ids);
+      const invalidatesRoute = shouldInvalidatePinnedDeepLink(
+        deepLinkedSessionId ?? null,
+        ids,
+      );
+      if (!invalidatesPin && !invalidatesRoute) return;
+      setSessions((current) =>
+        removeInvalidatedPinnedRows(
+          current,
+          pinnedId,
+          deepLinkedSessionId ?? null,
+          ids,
+        ),
+      );
+      setOverviewSessions((current) =>
+        removeInvalidatedPinnedRows(
+          current,
+          pinnedId,
+          deepLinkedSessionId ?? null,
+          ids,
+        ),
+      );
+      pinnedSessionRef.current = null;
+      deepLinkRequestRef.current = invalidateRequests(deepLinkRequestRef.current);
+      setDeepLinkLoading(false);
+      setExpandedId((current) =>
+        current === pinnedId || current === deepLinkedSessionId ? null : current,
+      );
+      setDeepLinkError(null);
+      if (shouldReloadPinnedDeepLink(deepLinkedSessionId ?? null, ids)) {
+        setDeepLinkReloadGeneration((generation) => generation + 1);
+      } else if (
+        shouldLeaveDeletedSessionRoute(deepLinkedSessionId ?? null, ids)
+      ) {
+        navigate({ pathname: "/sessions", search: locationSearch }, { replace: true });
+      }
+    },
+    [deepLinkedSessionId, locationSearch, navigate],
+  );
+
   useLayoutEffect(() => {
     if (loading) {
       setAfterTitle(null);
@@ -823,17 +994,93 @@ export default function SessionsPage() {
     // another process) don't flicker the whole page or drop the user's
     // scroll position.
     if (!silent) setLoading(true);
+    const started = beginSessionListRequest(sessionListGuardRef.current);
+    sessionListGuardRef.current = started.state;
     api
       .getSessions(PAGE_SIZE, p * PAGE_SIZE)
       .then((resp) => {
-        setSessions(resp.sessions);
-        setTotal(resp.total);
+        const applied = applySessionListResponse(
+          sessionListGuardRef.current,
+          started.requestGeneration,
+          resp.sessions,
+        );
+        if (!applied) return;
+        sessionListGuardRef.current = applied.state;
+        pageSessionIdsRef.current = new Set(
+          applied.rows.map((session) => session.id),
+        );
+        const pinned = pinnedSessionRef.current;
+        setSessions(
+          pinned && !applied.rows.some((session) => session.id === pinned.id)
+            ? [pinned, ...applied.rows]
+            : applied.rows,
+        );
+        setTotal(Math.max(0, resp.total - applied.filteredCount));
       })
       .catch(() => {})
       .finally(() => {
-        if (!silent) setLoading(false);
+        if (
+          isCurrentSessionListRequest(
+            sessionListGuardRef.current,
+            started.requestGeneration,
+          )
+        ) {
+          setLoading(false);
+        }
       });
   }, []);
+
+  useEffect(() => {
+    const previousPinnedId = pinnedSessionRef.current?.id ?? null;
+    pinnedSessionRef.current = null;
+    if (previousPinnedId && !pageSessionIdsRef.current.has(previousPinnedId)) {
+      setSessions((current) =>
+        clearPinnedDeepLinkSession(current, previousPinnedId),
+      );
+    }
+    const cleared = clearedSessionDeepLinkState();
+    setExpandedId(cleared.expandedId);
+    setDeepLinkError(cleared.error);
+    setDeepLinkLoading(false);
+    deepLinkRequestRef.current = invalidateRequests(deepLinkRequestRef.current);
+
+    if (!deepLinkedSessionId) {
+      return;
+    }
+
+    const started = beginRequest(deepLinkRequestRef.current);
+    deepLinkRequestRef.current = started.state;
+    setDeepLinkLoading(true);
+    queueMicrotask(() => {
+      if (!isCurrentRequest(deepLinkRequestRef.current, started.requestGeneration)) return;
+      setView("list");
+      api
+        .getSessionDetail(deepLinkedSessionId)
+        .then((session) => {
+          if (!isCurrentRequest(deepLinkRequestRef.current, started.requestGeneration)) return;
+          pinnedSessionRef.current = session;
+          setDeepLinkLoading(false);
+          setExpandedId(session.id);
+          setSessions((current) =>
+            current.some((item) => item.id === session.id)
+              ? current
+              : [session, ...current],
+          );
+        })
+        .catch((error) => {
+          if (!isCurrentRequest(deepLinkRequestRef.current, started.requestGeneration)) return;
+          pinnedSessionRef.current = null;
+          setDeepLinkLoading(false);
+          const failed = clearedSessionDeepLinkState(String(error));
+          setExpandedId(failed.expandedId);
+          setDeepLinkError(failed.error);
+        });
+    });
+
+    return () => {
+      deepLinkRequestRef.current = invalidateRequests(deepLinkRequestRef.current);
+    };
+  }, [deepLinkedSessionId, deepLinkReloadGeneration]);
 
   const loadStats = useCallback(() => {
     api
@@ -851,6 +1098,12 @@ export default function SessionsPage() {
         const text = await file.text();
         const importedSessions = parseImportSessions(text);
         const result = await api.importSessions(importedSessions);
+        sessionListGuardRef.current = resetSessionListGuard(
+          sessionListGuardRef.current,
+        );
+        overviewListGuardRef.current = resetSessionListGuard(
+          overviewListGuardRef.current,
+        );
         showToast(`Import complete: ${importSummary(result)}`, "success");
         clearSelection();
         loadSessions(page, true);
@@ -907,10 +1160,19 @@ export default function SessionsPage() {
         .getStatus()
         .then(setStatus)
         .catch(() => {});
+      const started = beginSessionListRequest(overviewListGuardRef.current);
+      overviewListGuardRef.current = started.state;
       api
         .getSessions(50)
         .then((r) => {
-          setOverviewSessions(r.sessions);
+          const applied = applySessionListResponse(
+            overviewListGuardRef.current,
+            started.requestGeneration,
+            r.sessions,
+          );
+          if (!applied) return;
+          overviewListGuardRef.current = applied.state;
+          setOverviewSessions(applied.rows);
           // The dashboard server and a terminal CLI are separate
           // processes sharing one session DB — there is no push channel,
           // so we detect sessions created in another process here. The
@@ -918,7 +1180,7 @@ export default function SessionsPage() {
           // reuse its head id as a cheap change signal: when it changes,
           // silently refresh the paginated list so the new session shows
           // up in real time without a visible loading flicker.
-          const newest = r.sessions[0]?.id ?? null;
+          const newest = applied.rows[0]?.id ?? null;
           if (shouldRefreshSessions(newestSeenRef.current, newest)) {
             loadSessions(pageRef.current, true);
           }
@@ -970,26 +1232,55 @@ export default function SessionsPage() {
   // Debounced FTS search
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
+    searchRequestRef.current = invalidateRequests(searchRequestRef.current);
 
     if (!search.trim()) {
       debounceRef.current = setTimeout(() => {
         setSearchResults(null);
         setSearching(false);
       }, 0);
-      return;
+    } else {
+      debounceRef.current = setTimeout(() => {
+        const started = beginRequest(searchRequestRef.current);
+        searchRequestRef.current = started.state;
+        setSearching(true);
+        api
+          .searchSessions(search.trim())
+          .then((resp) => {
+            if (
+              isCurrentRequest(
+                searchRequestRef.current,
+                started.requestGeneration,
+              )
+            ) {
+              setSearchResults(resp.results);
+            }
+          })
+          .catch(() => {
+            if (
+              isCurrentRequest(
+                searchRequestRef.current,
+                started.requestGeneration,
+              )
+            ) {
+              setSearchResults(null);
+            }
+          })
+          .finally(() => {
+            const settled = settleRequest(
+              searchRequestRef.current,
+              started.requestGeneration,
+            );
+            if (settled === searchRequestRef.current) return;
+            searchRequestRef.current = settled;
+            setSearching(settled.loading);
+          });
+      }, 300);
     }
-
-    debounceRef.current = setTimeout(() => {
-      setSearching(true);
-      api
-        .searchSessions(search.trim())
-        .then((resp) => setSearchResults(resp.results))
-        .catch(() => setSearchResults(null))
-        .finally(() => setSearching(false));
-    }, 300);
 
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
+      searchRequestRef.current = invalidateRequests(searchRequestRef.current);
     };
   }, [search]);
 
@@ -998,7 +1289,10 @@ export default function SessionsPage() {
       async (id: string) => {
         try {
           await api.deleteSession(id);
+          invalidateSessionLists([id]);
+          invalidatePinnedSession([id]);
           setSessions((prev) => prev.filter((s) => s.id !== id));
+          setOverviewSessions((prev) => prev.filter((s) => s.id !== id));
           setTotal((prev) => prev - 1);
           if (expandedId === id) setExpandedId(null);
           // Drop the deleted ID from any active bulk-select set — it
@@ -1022,6 +1316,8 @@ export default function SessionsPage() {
       },
       [
         expandedId,
+        invalidatePinnedSession,
+        invalidateSessionLists,
         refreshEmptyCount,
         showToast,
         loadStats,
@@ -1106,7 +1402,12 @@ export default function SessionsPage() {
       // pagination stays correct, and so any rows the reload pulls in
       // from later pages render in place.
       const deletedSet = new Set(ids);
+      invalidateSessionLists(deletedSet);
+      invalidatePinnedSession(deletedSet);
       setSessions((prev) => prev.filter((s) => !deletedSet.has(s.id)));
+      setOverviewSessions((prev) =>
+        prev.filter((s) => !deletedSet.has(s.id)),
+      );
       setTotal((prev) => Math.max(0, prev - resp.deleted));
       if (expandedId && deletedSet.has(expandedId)) setExpandedId(null);
       clearSelection();
@@ -1120,6 +1421,8 @@ export default function SessionsPage() {
   }, [
     clearSelection,
     expandedId,
+    invalidatePinnedSession,
+    invalidateSessionLists,
     loadSessions,
     page,
     refreshEmptyCount,
@@ -1146,6 +1449,11 @@ export default function SessionsPage() {
         "success",
       );
       setDeleteEmptyOpen(false);
+      invalidateSessionLists(null);
+      invalidatePinnedSession(null);
+      setOverviewSessions((current) =>
+        reconcileOverviewAfterDeletion(current, null),
+      );
       // Reload the current page so any newly-vanished empty sessions
       // drop out of the visible list, and re-fetch the empty count so
       // the button hides itself.
@@ -1157,6 +1465,8 @@ export default function SessionsPage() {
       setDeletingEmpty(false);
     }
   }, [
+    invalidatePinnedSession,
+    invalidateSessionLists,
     loadSessions,
     page,
     refreshEmptyCount,
@@ -1224,6 +1534,11 @@ export default function SessionsPage() {
         "success",
       );
       setPruneOpen(false);
+      invalidateSessionLists(null);
+      invalidatePinnedSession(null);
+      setOverviewSessions((current) =>
+        reconcileOverviewAfterDeletion(current, null),
+      );
       loadSessions(0);
       setPage(0);
       loadStats();
@@ -1232,7 +1547,14 @@ export default function SessionsPage() {
     } finally {
       setPruning(false);
     }
-  }, [pruneDays, showToast, loadSessions, loadStats]);
+  }, [
+    pruneDays,
+    showToast,
+    invalidatePinnedSession,
+    invalidateSessionLists,
+    loadSessions,
+    loadStats,
+  ]);
 
   const pendingSession = sessionDelete.pendingId
     ? sessions.find((s) => s.id === sessionDelete.pendingId)
@@ -1291,7 +1613,11 @@ export default function SessionsPage() {
   if (loading) {
     return (
       <div className="flex items-center justify-center py-24">
-        <Spinner className="text-2xl text-primary" />
+        {deepLinkLoading && deepLinkedSessionId ? (
+          <SessionDeepLinkLoadingStatus sessionId={deepLinkedSessionId} />
+        ) : (
+          <Spinner className="text-2xl text-primary" />
+        )}
       </div>
     );
   }
@@ -1300,6 +1626,15 @@ export default function SessionsPage() {
     <div className="flex min-w-0 w-full max-w-full flex-col gap-4">
       <PluginSlot name="sessions:top" />
       <Toast toast={toast} />
+      {deepLinkLoading && deepLinkedSessionId && (
+        <SessionDeepLinkLoadingStatus sessionId={deepLinkedSessionId} />
+      )}
+      {deepLinkError && (
+        <SessionDeepLinkAlert
+          sessionId={deepLinkedSessionId ?? ""}
+          detail={deepLinkError}
+        />
+      )}
       <input
         ref={importInputRef}
         type="file"
@@ -1699,7 +2034,7 @@ export default function SessionsPage() {
             <div className="flex min-w-0 flex-col gap-1.5">
               {filtered.map((s, index) => (
                 <SessionRow
-                  key={s.id}
+                  key={profileScopedSessionKey(profile, s.id)}
                   session={s}
                   snippet={snippetMap.get(s.id)}
                   searchQuery={search || undefined}
@@ -1748,7 +2083,7 @@ export default function SessionsPage() {
               <CardContent className="grid min-w-0 gap-3">
                 {recentSessions.map((s) => (
                   <div
-                    key={s.id}
+                    key={profileScopedSessionKey(profile, s.id)}
                     className="flex min-w-0 max-w-full flex-col gap-2 border border-border p-3 sm:flex-row sm:items-center sm:justify-between"
                   >
                     <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -1788,6 +2123,16 @@ export default function SessionsPage() {
 
       <PluginSlot name="sessions:bottom" />
     </div>
+  );
+}
+
+export default function SessionsPage() {
+  const { profile } = useProfileScope();
+  return (
+    <SessionsWorkspace
+      key={profileScopedSessionKey(profile)}
+      profile={profile}
+    />
   );
 }
 

@@ -80,6 +80,23 @@ def db(tmp_path):
 # =========================================================================
 
 class TestSessionLifecycle:
+    def test_read_snapshot_closes_dedicated_connection_on_success_and_error(self, db):
+        snapshots = []
+
+        with db.read_snapshot() as snapshot:
+            snapshots.append(snapshot)
+            assert snapshot.list_sessions_rich() == []
+        assert snapshots[0]._conn is None
+
+        with pytest.raises(RuntimeError, match="stop scan"):
+            with db.read_snapshot() as snapshot:
+                snapshots.append(snapshot)
+                snapshot.list_sessions_rich()
+                raise RuntimeError("stop scan")
+        assert snapshots[1]._conn is None
+
+        assert db.create_session("writer-still-usable", "cli") == "writer-still-usable"
+
     def test_create_and_get_session(self, db):
         sid = db.create_session(
             session_id="s1",

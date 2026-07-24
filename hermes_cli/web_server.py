@@ -44,6 +44,9 @@ import zipfile
 
 from hermes_cli._subprocess_compat import windows_detach_flags, windows_hide_flags
 import urllib.request
+import tempfile
+import shutil
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -11147,6 +11150,118 @@ def _open_session_db_for_profile(profile: Optional[str]):
         return SessionDB()
     _name, home = _cron_profile_home(profile)
     return SessionDB(db_path=Path(home) / "state.db")
+
+
+class _MemoryWikiSnapshotDB:
+    """SessionDB wrapper that deletes its private SQLite snapshot on close."""
+
+    def __init__(self, inner, snapshot_dir: str):
+        self._inner = inner
+        self._snapshot_dir = snapshot_dir
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    def close(self):
+        try:
+            self._inner.close()
+        finally:
+            shutil.rmtree(self._snapshot_dir, ignore_errors=True)
+
+
+def _stat_existing(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _copy_stable_sqlite_snapshot(db_path: Path) -> tuple[str, Path] | None:
+    """Copy SQLite files to a temp dir without mutating the live profile DB.
+
+    Memory Wiki GETs must not create WAL/SHM sidecars or run migrations on the
+    source. Opening a live database with ``immutable=1`` is unsafe, so we first
+    copy a stable source file set and then open the private copy immutable.
+    """
+
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    before = {
+        "db": _stat_existing(db_path),
+        "wal": _stat_existing(wal_path),
+        "shm": _stat_existing(shm_path),
+    }
+    if before["db"] is None:
+        return None
+    if (before["wal"] is None) != (before["shm"] is None):
+        raise HTTPException(
+            status_code=503,
+            detail="Memory Wiki state has an incomplete WAL snapshot",
+        )
+
+    snapshot_dir = tempfile.mkdtemp(prefix="hermes-memory-wiki-")
+    snapshot_db = Path(snapshot_dir) / "state.db"
+    try:
+        shutil.copy2(db_path, snapshot_db)
+        if before["wal"] is not None:
+            shutil.copy2(wal_path, Path(f"{snapshot_db}-wal"))
+            shutil.copy2(shm_path, Path(f"{snapshot_db}-shm"))
+
+        after = {
+            "db": _stat_existing(db_path),
+            "wal": _stat_existing(wal_path),
+            "shm": _stat_existing(shm_path),
+        }
+        if after != before:
+            raise HTTPException(
+                status_code=503,
+                detail="Memory Wiki state changed while creating read-only snapshot",
+            )
+
+        check = sqlite3.connect(str(snapshot_db))
+        try:
+            result = check.execute("PRAGMA quick_check").fetchone()
+            if result is None or result[0] != "ok":
+                raise HTTPException(
+                    status_code=503,
+                    detail="Memory Wiki snapshot failed SQLite consistency check",
+                )
+        finally:
+            check.close()
+        return snapshot_dir, snapshot_db
+    except Exception:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        raise
+
+
+def _open_memory_wiki_db_for_profile(profile: Optional[str]):
+    """Open an immutable private copy of existing session state."""
+    from hermes_state import DEFAULT_DB_PATH, SessionDB
+
+    if not profile:
+        db_path = Path(DEFAULT_DB_PATH)
+    else:
+        _name, home = _cron_profile_home(profile)
+        db_path = Path(home) / "state.db"
+    if not db_path.is_file():
+        return None
+
+    copied = _copy_stable_sqlite_snapshot(db_path)
+    if copied is None:
+        return None
+    snapshot_dir, snapshot_db = copied
+    try:
+        db = SessionDB(db_path=snapshot_db, read_only=True, immutable=True)
+    except Exception:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        raise
+    return _MemoryWikiSnapshotDB(db, snapshot_dir)
+
+
+from hermes_cli.memory_wiki_routes import create_memory_wiki_router
+
+app.include_router(create_memory_wiki_router(_open_memory_wiki_db_for_profile))
 
 
 @app.get("/api/sessions/{session_id}")

@@ -27,6 +27,7 @@ import { useSearchParams } from "react-router-dom";
 
 import { useI18n } from "@/i18n";
 import { api, type SessionInfo } from "@/lib/api";
+import { chatSessionListScopeKey } from "@/lib/chat-session-list-scope";
 import { cn, timeAgo } from "@/lib/utils";
 
 const SESSION_LIMIT = 30;
@@ -55,7 +56,7 @@ function rowLabel(session: SessionInfo, untitled: string): string {
   return untitled;
 }
 
-export function ChatSessionList({
+function ProfileScopedChatSessionList({
   activeSessionId,
   profile,
   className,
@@ -256,5 +257,14 @@ export function ChatSessionList({
         {content}
       </div>
     </aside>
+  );
+}
+
+export function ChatSessionList(props: ChatSessionListProps) {
+  return (
+    <ProfileScopedChatSessionList
+      key={chatSessionListScopeKey(props.profile)}
+      {...props}
+    />
   );
 }
