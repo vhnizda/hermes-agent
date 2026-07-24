@@ -268,15 +268,15 @@ function DailyTable({ daily }: { daily: AnalyticsDailyEntry[] }) {
                   <td className="py-2 pr-4 font-medium">
                       {formatDate(d.day)}
                     </td>
-                  <td className="text-right py-2 px-4 text-muted-foreground">
+                  <td className="text-right py-2 px-4 text-base tabular-nums text-muted-foreground">
                       {d.sessions}
                     </td>
-                  <td className="text-right py-2 px-4">
+                  <td className="text-right py-2 px-4 text-base font-semibold tabular-nums">
                     <span style={{ color: "var(--series-input-token)" }}>
                         {formatTokens(d.input_tokens)}
                       </span>
                   </td>
-                  <td className="text-right py-2 pl-4">
+                  <td className="text-right py-2 pl-4 text-base font-semibold tabular-nums">
                     <span style={{ color: "var(--series-output-token)" }}>
                         {formatTokens(d.output_tokens)}
                       </span>
