@@ -11182,57 +11182,74 @@ def _copy_stable_sqlite_snapshot(db_path: Path) -> tuple[str, Path] | None:
 
     Memory Wiki GETs must not create WAL/SHM sidecars or run migrations on the
     source. Opening a live database with ``immutable=1`` is unsafe, so we first
-    copy a stable source file set and then open the private copy immutable.
+    copy a stable source file set and then open the private copy immutable. The
+    live gateway may append to the WAL while a dashboard request is copying the
+    files, so retry a few times before surfacing the fail-closed 503.
     """
 
     wal_path = Path(f"{db_path}-wal")
     shm_path = Path(f"{db_path}-shm")
-    before = {
-        "db": _stat_existing(db_path),
-        "wal": _stat_existing(wal_path),
-        "shm": _stat_existing(shm_path),
-    }
-    if before["db"] is None:
-        return None
-    if (before["wal"] is None) != (before["shm"] is None):
-        raise HTTPException(
-            status_code=503,
-            detail="Memory Wiki state has an incomplete WAL snapshot",
-        )
-
-    snapshot_dir = tempfile.mkdtemp(prefix="hermes-memory-wiki-")
-    snapshot_db = Path(snapshot_dir) / "state.db"
-    try:
-        shutil.copy2(db_path, snapshot_db)
-        if before["wal"] is not None:
-            shutil.copy2(wal_path, Path(f"{snapshot_db}-wal"))
-            shutil.copy2(shm_path, Path(f"{snapshot_db}-shm"))
-
-        after = {
+    last_error: HTTPException | None = None
+    for attempt in range(4):
+        before = {
             "db": _stat_existing(db_path),
             "wal": _stat_existing(wal_path),
             "shm": _stat_existing(shm_path),
         }
-        if after != before:
-            raise HTTPException(
+        if before["db"] is None:
+            return None
+        if (before["wal"] is None) != (before["shm"] is None):
+            last_error = HTTPException(
                 status_code=503,
-                detail="Memory Wiki state changed while creating read-only snapshot",
+                detail="Memory Wiki state has an incomplete WAL snapshot",
             )
+            time.sleep(0.05 * (attempt + 1))
+            continue
 
-        check = sqlite3.connect(str(snapshot_db))
+        snapshot_dir = tempfile.mkdtemp(prefix="hermes-memory-wiki-")
+        snapshot_db = Path(snapshot_dir) / "state.db"
         try:
-            result = check.execute("PRAGMA quick_check").fetchone()
-            if result is None or result[0] != "ok":
-                raise HTTPException(
+            shutil.copy2(db_path, snapshot_db)
+            if before["wal"] is not None:
+                shutil.copy2(wal_path, Path(f"{snapshot_db}-wal"))
+                shutil.copy2(shm_path, Path(f"{snapshot_db}-shm"))
+
+            after = {
+                "db": _stat_existing(db_path),
+                "wal": _stat_existing(wal_path),
+                "shm": _stat_existing(shm_path),
+            }
+            if after != before:
+                last_error = HTTPException(
                     status_code=503,
-                    detail="Memory Wiki snapshot failed SQLite consistency check",
+                    detail="Memory Wiki state changed while creating read-only snapshot",
                 )
-        finally:
-            check.close()
-        return snapshot_dir, snapshot_db
-    except Exception:
-        shutil.rmtree(snapshot_dir, ignore_errors=True)
-        raise
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
+                time.sleep(0.05 * (attempt + 1))
+                continue
+
+            check = sqlite3.connect(str(snapshot_db))
+            try:
+                result = check.execute("PRAGMA quick_check").fetchone()
+                if result is None or result[0] != "ok":
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Memory Wiki snapshot failed SQLite consistency check",
+                    )
+            finally:
+                check.close()
+            return snapshot_dir, snapshot_db
+        except HTTPException:
+            shutil.rmtree(snapshot_dir, ignore_errors=True)
+            raise
+        except Exception:
+            shutil.rmtree(snapshot_dir, ignore_errors=True)
+            raise
+
+    raise last_error or HTTPException(
+        status_code=503,
+        detail="Memory Wiki snapshot is temporarily unavailable",
+    )
 
 
 def _open_memory_wiki_db_for_profile(profile: Optional[str]):

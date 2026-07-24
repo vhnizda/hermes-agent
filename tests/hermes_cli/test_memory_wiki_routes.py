@@ -250,13 +250,13 @@ def test_dashboard_memory_wiki_opener_fails_closed_when_source_changes_during_co
     SessionDB(db_path=db_path).close()
     monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", db_path)
     original_copy2 = web_server.shutil.copy2
-    copied_main = False
+    mutate_count = 0
 
     def copy2_and_mutate(src, dst, *args, **kwargs):
-        nonlocal copied_main
+        nonlocal mutate_count
         result = original_copy2(src, dst, *args, **kwargs)
-        if Path(src) == db_path and not copied_main:
-            copied_main = True
+        if Path(src) == db_path:
+            mutate_count += 1
             with db_path.open("ab") as handle:
                 handle.write(b"changed")
         return result
