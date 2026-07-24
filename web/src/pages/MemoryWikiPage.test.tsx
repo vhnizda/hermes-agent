@@ -54,11 +54,11 @@ describe("MemoryWikiPage", () => {
   });
 
   it("warns when a bounded day scan may be incomplete", () => {
-    const html = renderToStaticMarkup(<MemoryWikiTruncationWarning scanLimit={10_000} />);
+    const html = renderToStaticMarkup(<MemoryWikiTruncationWarning scanLimit={500} />);
 
     expect(html).toContain('role="status"');
     expect(html).toContain('aria-live="polite"');
-    expect(html).toContain("10,000");
+    expect(html).toContain("500");
     expect(html).toContain("not a complete-day total");
   });
 
@@ -82,7 +82,7 @@ describe("MemoryWikiPage", () => {
         returned: 2,
         total: 3,
         has_more: true,
-        scan_limit: 10_000,
+        scan_limit: 500,
         truncated: false,
       },
       sessions: [session("a"), session("b")],
@@ -95,7 +95,7 @@ describe("MemoryWikiPage", () => {
         returned: 2,
         total: 3,
         has_more: false,
-        scan_limit: 10_000,
+        scan_limit: 500,
         truncated: false,
       },
       sessions: [session("b"), session("c")],

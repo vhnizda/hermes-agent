@@ -96,7 +96,7 @@ def test_iter_session_rows_enforces_the_scan_budget():
     scanned = list(iter_session_rows(db, page_size=3_000))
 
     assert len(scanned) == _MAX_SCAN_ROWS
-    assert db.calls[-1]["limit"] == 1_000
+    assert db.calls[-1]["limit"] == _MAX_SCAN_ROWS
 
 
 def test_memory_wiki_skips_non_finite_and_out_of_range_timestamps():
@@ -130,8 +130,8 @@ def test_memory_wiki_skips_non_finite_and_out_of_range_timestamps():
     assert [row["id"] for row in detail["sessions"]] == ["valid"]
 
 
-def test_list_days_and_get_day_include_rows_beyond_5000():
-    from hermes_cli.memory_wiki import get_day, list_days
+def test_list_days_and_get_day_stop_at_the_500_row_scan_budget():
+    from hermes_cli.memory_wiki import _MAX_SCAN_ROWS, get_day, list_days
 
     started_at = _utc_timestamp("2026-07-22T08:00:00")
     rows = [
@@ -142,21 +142,22 @@ def test_list_days_and_get_day_include_rows_beyond_5000():
             "last_active": started_at,
             "message_count": 1,
         }
-        for index in range(5_003)
+        for index in range(_MAX_SCAN_ROWS + 3)
     ]
-    rows[5_000]["id"] = "older-archived"
-    rows[5_001]["id"] = "older-child"
-    rows[5_002]["id"] = "older-compression-continuation"
+    rows[_MAX_SCAN_ROWS - 3]["id"] = "older-archived"
+    rows[_MAX_SCAN_ROWS - 2]["id"] = "older-child"
+    rows[_MAX_SCAN_ROWS - 1]["id"] = "older-compression-continuation"
+    rows[_MAX_SCAN_ROWS]["id"] = "past-scan-budget"
 
     days_db = _PagedSessionDB(rows)
     detail_db = _PagedSessionDB(rows)
-    days = list_days(days_db, limit=90)
-    detail = get_day(detail_db, "2026-07-22", limit=3, offset=5_000)
+    days = list_days(days_db, limit=30)
+    detail = get_day(detail_db, "2026-07-22", limit=3, offset=_MAX_SCAN_ROWS - 3)
 
-    assert days[0]["session_count"] == 5_003
-    assert days[0]["message_count"] == 5_003
+    assert days[0]["session_count"] == _MAX_SCAN_ROWS
+    assert days[0]["message_count"] == _MAX_SCAN_ROWS
     assert detail is not None
-    assert detail["summary"]["session_count"] == 5_003
+    assert detail["summary"]["session_count"] == _MAX_SCAN_ROWS
     assert {session["id"] for session in detail["sessions"]} == {
         "older-archived",
         "older-child",
@@ -164,15 +165,15 @@ def test_list_days_and_get_day_include_rows_beyond_5000():
     }
     assert detail["pagination"] == {
         "limit": 3,
-        "offset": 5_000,
+        "offset": _MAX_SCAN_ROWS - 3,
         "returned": 3,
-        "total": 5_003,
+        "total": _MAX_SCAN_ROWS,
         "has_more": False,
-        "scan_limit": 10_000,
-        "truncated": False,
+        "scan_limit": _MAX_SCAN_ROWS,
+        "truncated": True,
     }
-    assert len(days_db.calls) > 10
-    assert len(detail_db.calls) > 10
+    assert len(days_db.calls) == 1
+    assert len(detail_db.calls) == 1
 
 
 def test_get_day_marks_truncated_when_target_day_crosses_scan_boundary():
@@ -276,7 +277,7 @@ def test_list_days_groups_sessions_by_utc_start_date(tmp_path):
             ],
         )
 
-        assert list_days(db, limit=90) == [
+        assert list_days(db, limit=30) == [
             {
                 "date": "2026-07-23",
                 "session_count": 1,
@@ -343,12 +344,12 @@ def test_get_day_returns_lightweight_sessions_newest_first(tmp_path):
                 "sources": ["cli", "discord"],
             },
             "pagination": {
-                "limit": 10_000,
+                "limit": 500,
                 "offset": 0,
                 "returned": 2,
                 "total": 2,
                 "has_more": False,
-                "scan_limit": 10_000,
+                "scan_limit": 500,
                 "truncated": False,
             },
             "sessions": [
@@ -435,7 +436,7 @@ def test_list_days_includes_raw_archived_and_child_history_once(tmp_path):
         assert child["parent_session_id"] == "root"
         assert db.set_session_archived("archived", True) is True
 
-        assert list_days(db, limit=90) == [
+        assert list_days(db, limit=30) == [
             {
                 "date": "2026-07-22",
                 "session_count": 3,

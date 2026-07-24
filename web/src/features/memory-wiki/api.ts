@@ -2,11 +2,11 @@ import { fetchJSON } from "@/lib/api";
 
 import type { MemoryWikiDayDetail, MemoryWikiDaysResponse } from "./model";
 
-export function getMemoryWikiDays(limit = 90): Promise<MemoryWikiDaysResponse> {
+export function getMemoryWikiDays(limit = 30): Promise<MemoryWikiDaysResponse> {
   return fetchJSON<MemoryWikiDaysResponse>(`/api/memory-wiki/days?limit=${limit}`);
 }
 
-const MEMORY_WIKI_DAY_LIMIT = 10_000;
+const MEMORY_WIKI_DAY_LIMIT = 500;
 
 export function getMemoryWikiDay(
   date: string,

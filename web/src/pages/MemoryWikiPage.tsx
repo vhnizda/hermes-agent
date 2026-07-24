@@ -149,7 +149,7 @@ function MemoryWikiWorkspace({ profile }: { profile: string }) {
     daysRequestRef.current = started.state;
     setLoading(true);
     setDaysError(null);
-    getMemoryWikiDays(90)
+    getMemoryWikiDays(30)
       .then((response) => {
         if (!isCurrentRequest(daysRequestRef.current, started.requestGeneration)) return;
         setDays(response.days);

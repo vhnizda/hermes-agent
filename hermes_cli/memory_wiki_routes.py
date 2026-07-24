@@ -26,7 +26,7 @@ def create_memory_wiki_router(open_db: OpenSessionDB) -> APIRouter:
 
     @router.get("/days")
     async def get_days(
-        limit: int = Query(default=90, ge=1, le=365),
+        limit: int = Query(default=30, ge=1, le=30),
         profile: str | None = None,
     ) -> dict[str, Any]:
         def query() -> dict[str, Any]:

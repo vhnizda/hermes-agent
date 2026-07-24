@@ -103,12 +103,12 @@ def test_day_route_returns_session_evidence(tmp_path):
             "sources": ["discord"],
         },
         "pagination": {
-            "limit": 10000,
+            "limit": 500,
             "offset": 0,
             "returned": 1,
             "total": 1,
             "has_more": False,
-            "scan_limit": 10000,
+            "scan_limit": 500,
             "truncated": False,
         },
         "sessions": [
@@ -136,8 +136,9 @@ def test_day_route_validates_pagination_bounds(tmp_path):
     app.include_router(create_memory_wiki_router(lambda _profile: SessionDB(db_path=db_path)))
     client = TestClient(app)
 
-    assert client.get("/api/memory-wiki/days/2026-07-22?limit=10001").status_code == 422
-    assert client.get("/api/memory-wiki/days/2026-07-22?offset=10001").status_code == 422
+    assert client.get("/api/memory-wiki/days/2026-07-22?limit=501").status_code == 422
+    assert client.get("/api/memory-wiki/days/2026-07-22?offset=501").status_code == 422
+    assert client.get("/api/memory-wiki/days?limit=31").status_code == 422
 
 
 def test_unknown_day_returns_404(tmp_path):

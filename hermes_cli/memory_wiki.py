@@ -8,7 +8,7 @@ from typing import Any, Iterator
 
 
 _SESSION_PAGE_SIZE = 500
-_MAX_SCAN_ROWS = 10_000
+_MAX_SCAN_ROWS = 500
 _MAX_DAY_PAGE_SIZE = _MAX_SCAN_ROWS
 _MAX_DAY_OFFSET = _MAX_SCAN_ROWS
 
@@ -68,7 +68,7 @@ def iter_session_rows(
                 return
 
 
-def list_days(db: Any, limit: int = 90) -> list[dict[str, Any]]:
+def list_days(db: Any, limit: int = 30) -> list[dict[str, Any]]:
     """Group bounded session history by UTC start date, newest day first."""
     if limit < 1:
         return []
