@@ -50,6 +50,15 @@ import { cn, themedBody } from "@/lib/utils";
 // invalid names (uppercase, spaces, …) before round-tripping a doomed POST.
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+function profileLabel(name: string | null | undefined): string {
+  if (!name || name === "default") return "Alice";
+  return name
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+}
+
 /** Braille unicode spinner (`unicode-animations`); static first frame when reduced motion is preferred. */
 function ProfilesLoadingSpinner() {
   const { frames, interval } = spinners.braille;
@@ -875,7 +884,7 @@ export default function ProfilesPage() {
                   <SelectOption value="">{t.profiles.cloneFromNone}</SelectOption>
                   {profiles.map((profile) => (
                     <SelectOption key={profile.name} value={profile.name}>
-                      {profile.name}
+                      {profileLabel(profile.name)}
                     </SelectOption>
                   ))}
                 </Select>
@@ -992,14 +1001,14 @@ export default function ProfilesPage() {
               <span>
                 {L.activeProfile}:{" "}
                 <span className="font-medium text-foreground">
-                  {activeInfo.active}
+                  {profileLabel(activeInfo.active)}
                 </span>
               </span>
             </span>
 
             {activeInfo.current !== activeInfo.active && (
               <span className="font-mono text-muted-foreground/80">
-                ({activeInfo.current})
+                ({profileLabel(activeInfo.current)})
               </span>
             )}
           </CardContent>
@@ -1092,7 +1101,9 @@ export default function ProfilesPage() {
                       <div className="flex items-start gap-2">
                         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                           <span className="font-medium text-sm truncate">
-                            {p.display_name?.trim() ? `${p.display_name.trim()} (${p.name})` : p.name}
+                            {p.display_name?.trim()
+                              ? `${p.display_name.trim()} (${profileLabel(p.name)})`
+                              : profileLabel(p.name)}
                           </span>
 
                           {active && (

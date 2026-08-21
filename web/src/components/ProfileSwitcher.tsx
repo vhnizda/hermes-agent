@@ -8,6 +8,15 @@ import { useProfileScope } from "@/contexts/useProfileScope";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 
+function profileLabel(name: string | null | undefined): string {
+  if (!name || name === "default") return "Alice";
+  return name
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+}
+
 /**
  * The machine dashboard's single write-target selector.
  *
@@ -23,7 +32,7 @@ export function ProfileSwitcher({ collapsed }: ProfileSwitcherProps) {
     () =>
       (t.app.currentProfileOption ?? "this dashboard ({name})").replace(
         "{name}",
-        currentProfile || "default",
+        profileLabel(currentProfile),
       ),
     [currentProfile, t.app.currentProfileOption],
   );
@@ -70,12 +79,12 @@ export function ProfileSwitcher({ collapsed }: ProfileSwitcherProps) {
           .filter((name) => name !== currentProfile)
           .map((name) => (
             <SelectOption key={name} value={name}>
-              {name}
+              {profileLabel(name)}
             </SelectOption>
           ))}
       </Select>
 
-      {collapsed && <span className="sr-only">{managed}</span>}
+      {collapsed && <span className="sr-only">{profileLabel(managed)}</span>}
     </div>
   );
 }

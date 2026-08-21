@@ -20,7 +20,11 @@ export function ProfileScopeBanner() {
         {(
           t.app.managingProfileBanner ??
           "Managing profile “{name}” — config, keys, skills, MCPs, model, and new chats apply to that profile."
-        ).replace("{name}", profile)}
+        ).replace("{name}", !profile || profile === "default" ? "Alice" : profile
+          .split(/[-_\s]+/)
+          .filter(Boolean)
+          .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+          .join(" "))}
       </span>
     </div>
   );
